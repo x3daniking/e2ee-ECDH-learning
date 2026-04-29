@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>E2EE Chat Tester</title>
+  <link rel="stylesheet" href="style.css">
+  <!-- libsodium — all crypto happens in the browser, zero crypto on server -->
+  <script src="https://cdn.jsdelivr.net/gh/jedisct1/libsodium.js@0.7.15/dist/browsers/sodium.js"></script>
+</head>
+<body>
+
+<header>
+  <h1>E2EE Chat Tester</h1>
+  <span>X25519 key exchange · XSalsa20-Poly1305 encryption · libsodium</span>
+  <button class="reset-btn" id="resetBtn">Reset All</button>
+</header>
+
+<div class="panes">
+
+  <!-- Alice -->
+  <div class="client-pane alice" id="alicePane">
+    <div class="pane-header">
+      <div class="label"><span class="status-dot" id="aliceDot"></span>Client A — Alice</div>
+      <div class="key-row">
+        <div>
+          <div class="key-label">Public Key</div>
+          <div class="key-value" id="alicePubKey">generating…</div>
+        </div>
+        <div>
+          <div class="key-label">Private Key <span style="color:#333;font-size:9px">(click to reveal)</span></div>
+          <div class="key-value private" id="alicePrivKey" title="click to reveal">••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••</div>
+        </div>
+      </div>
+    </div>
+    <div class="messages" id="aliceMessages">
+      <div class="waiting">Initialising keys…</div>
+    </div>
+    <div class="input-row">
+      <input type="text" id="aliceInput" placeholder="Type a message to Bob…" disabled>
+      <button id="aliceSend" disabled>Send</button>
+    </div>
+  </div>
+
+  <!-- Server Log -->
+  <div class="server-pane">
+    <div class="pane-header">
+      <div class="label">Server Log</div>
+    </div>
+    <div class="server-notice">Everything below is all the server ever sees — no plaintext, ever.</div>
+    <div class="server-log" id="serverLog">
+      <div class="waiting">Waiting for connections…</div>
+    </div>
+  </div>
+
+  <!-- Bob -->
+  <div class="client-pane bob" id="bobPane">
+    <div class="pane-header">
+      <div class="label"><span class="status-dot" id="bobDot"></span>Client B — Bob</div>
+      <div class="key-row">
+        <div>
+          <div class="key-label">Public Key</div>
+          <div class="key-value" id="bobPubKey">generating…</div>
+        </div>
+        <div>
+          <div class="key-label">Private Key <span style="color:#333;font-size:9px">(click to reveal)</span></div>
+          <div class="key-value private" id="bobPrivKey" title="click to reveal">••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••</div>
+        </div>
+      </div>
+    </div>
+    <div class="messages" id="bobMessages">
+      <div class="waiting">Initialising keys…</div>
+    </div>
+    <div class="input-row">
+      <input type="text" id="bobInput" placeholder="Type a message to Alice…" disabled>
+      <button id="bobSend" disabled>Send</button>
+    </div>
+  </div>
+
+</div>
+
+<script src="client.js"></script>
+<script>
+// Wait for libsodium to be ready
+window._sodiumReady = sodium.ready;
+
+// ── Utility ──────────────────────────────────────────────────────────────────
+
+function truncate(hex, n = 16) {
+  return hex.length > n * 2 ? hex.slice(0, n) + '…' : hex;
+}
+
+function ts(timestamp) {
+  return new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function cryptoFieldHtml(label, value, cls = '') {
+  return `<div class="crypto-field">
+    <span class="cf-label">${label}</span>
+    <span class="cf-value ${cls}" title="${value}">${truncate(value, 20)}</span>
+  </div>`;
+}
+
+let msgCounter = 0;
+function makeCryptoToggle(details) {
+  const id = 'cd-' + (++msgCounter);
+  const html = `
+    <div class="crypto-details">
+      <span class="crypto-toggle" onclick="toggleCrypto('${id}')">▸ crypto details</span>
+      <div class="crypto-body" id="${id}">
+        ${details}
+      </div>
+    </div>`;
+  return html;
+}
+
+function toggleCrypto(id) {
+  const el = document.getElementById(id);
+  const tog = el.previousElementSibling;
+  if (el.classList.toggle('open')) {
+    tog.textContent = '▾ crypto details';
+  } else {
+    tog.textContent = '▸ crypto details';
+  }
+}
+
+function appendMessage(container, html) {
+  // Remove "waiting" placeholder on first message
+  const waiting = container.querySelector('.waiting');
+  if (waiting) waiting.remove();
+  container.insertAdjacentHTML('beforeend', html);
+  container.scrollTop = container.scrollHeight;
+}
+
+function appendServerLog(html) {
+  const log = document.getElementById('serverLog');
+  const waiting = log.querySelector('.waiting');
+  if (waiting) waiting.remove();
+  log.insertAdjacentHTML('beforeend', html);
+  log.scrollTop = log.scrollHeight;
+}
+
+// ── Private key reveal toggles ────────────────────────────────────────────────
+
+function setupPrivKeyToggle(elId, getHex) {
+  const el = document.getElementById(elId);
+  let revealed = false;
+  el.addEventListener('click', () => {
+    revealed = !revealed;
+    if (revealed) {
+      el.textContent = getHex();
+      el.classList.add('revealed');
+      el.title = 'click to hide';
+    } else {
+      el.textContent = '••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••';
+      el.classList.remove('revealed');
+      el.title = 'click to reveal';
+    }
+  });
+}
+
+// ── Client setup ─────────────────────────────────────────────────────────────
+
+const alice = new ChatClient({
+  userId: 'Alice',
+  color: '#56d3a0',
+  onConnected(ok) {
+    document.getElementById('aliceDot').className = 'status-dot' + (ok ? ' connected' : '');
+    document.getElementById('aliceInput').disabled = !ok;
+    document.getElementById('aliceSend').disabled = !ok;
+    if (ok) {
+      document.getElementById('alicePubKey').textContent = truncate(alice.publicKeyHex, 24);
+      document.getElementById('alicePubKey').title = alice.publicKeyHex;
+      document.getElementById('aliceMessages').innerHTML = '';
+    }
+  },
+  onMessage(msg) {
+    if (msg.error) {
+      appendMessage(document.getElementById('aliceMessages'),
+        `<div class="message-bubble received"><div class="message-meta">${msg.from}</div><div class="message-text" style="color:#f66">Error: ${msg.error}</div></div>`);
+      return;
+    }
+    const crypto = makeCryptoToggle(`
+      ${cryptoFieldHtml('Received payload (nonce+cipher)', msg.crypto.payloadHex, 'cipher-color')}
+      ${cryptoFieldHtml('Sender public key', msg.crypto.senderPubHex, 'highlight')}
+      ${cryptoFieldHtml('Derived shared key (sharedRx = sender sharedTx)', msg.crypto.sharedKeyHex, 'highlight')}
+      ${cryptoFieldHtml('Nonce', msg.crypto.nonceHex)}
+      ${cryptoFieldHtml('Ciphertext', msg.crypto.cipherHex, 'cipher-color')}
+      ${cryptoFieldHtml('Decrypted plaintext', msg.plaintext || '(decryption failed)', 'plaintext-color')}
+    `);
+    appendMessage(document.getElementById('aliceMessages'),
+      `<div class="message-bubble received">
+        <div class="message-meta">${msg.from}</div>
+        <div class="message-text">${escHtml(msg.plaintext || '(decryption failed)')}</div>
+        ${crypto}
+      </div>`);
+  },
+  onLog: handleServerLog,
+  onDirectoryUpdate(dir) { /* directory updated silently */ },
+});
+
+const bob = new ChatClient({
+  userId: 'Bob',
+  color: '#7c83fd',
+  onConnected(ok) {
+    document.getElementById('bobDot').className = 'status-dot' + (ok ? ' connected' : '');
+    document.getElementById('bobInput').disabled = !ok;
+    document.getElementById('bobSend').disabled = !ok;
+    if (ok) {
+      document.getElementById('bobPubKey').textContent = truncate(bob.publicKeyHex, 24);
+      document.getElementById('bobPubKey').title = bob.publicKeyHex;
+      document.getElementById('bobMessages').innerHTML = '';
+    }
+  },
+  onMessage(msg) {
+    if (msg.error) {
+      appendMessage(document.getElementById('bobMessages'),
+        `<div class="message-bubble received"><div class="message-meta">${msg.from}</div><div class="message-text" style="color:#f66">Error: ${msg.error}</div></div>`);
+      return;
+    }
+    const crypto = makeCryptoToggle(`
+      ${cryptoFieldHtml('Received payload (nonce+cipher)', msg.crypto.payloadHex, 'cipher-color')}
+      ${cryptoFieldHtml('Sender public key', msg.crypto.senderPubHex, 'highlight')}
+      ${cryptoFieldHtml('Derived shared key (sharedRx = sender sharedTx)', msg.crypto.sharedKeyHex, 'highlight')}
+      ${cryptoFieldHtml('Nonce', msg.crypto.nonceHex)}
+      ${cryptoFieldHtml('Ciphertext', msg.crypto.cipherHex, 'cipher-color')}
+      ${cryptoFieldHtml('Decrypted plaintext', msg.plaintext || '(decryption failed)', 'plaintext-color')}
+    `);
+    appendMessage(document.getElementById('bobMessages'),
+      `<div class="message-bubble received">
+        <div class="message-meta">${msg.from}</div>
+        <div class="message-text">${escHtml(msg.plaintext || '(decryption failed)')}</div>
+        ${crypto}
+      </div>`);
+  },
+  onLog: handleServerLog,
+  onDirectoryUpdate(dir) { /* directory updated silently */ },
+});
+
+function escHtml(s) {
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+// ── Server log ────────────────────────────────────────────────────────────────
+
+let lastLogTime = 0;
+function handleServerLog(msg) {
+  // De-duplicate: two clients both receive server log events
+  // Use timestamp + event type as key to skip the duplicate
+  const key = `${msg.event}-${msg.timestamp}`;
+  if (window._lastLogKey === key) return;
+  window._lastLogKey = key;
+
+  let html = '';
+  if (msg.event === 'register') {
+    html = `<div class="log-entry ev-register">
+      <span class="le-time">[${ts(msg.timestamp)}]</span>
+      <span class="le-event"> REGISTER</span>
+      <div class="log-field"><span class="lf-label">userId</span><span class="lf-value">${escHtml(msg.userId)}</span></div>
+      <div class="log-field"><span class="lf-label">publicKey</span><span class="lf-value pubkey" title="${escHtml(msg.publicKey)}">${truncate(msg.publicKey, 20)}</span></div>
+    </div>`;
+  } else if (msg.event === 'message') {
+    html = `<div class="log-entry ev-message">
+      <span class="le-time">[${ts(msg.timestamp)}]</span>
+      <span class="le-event"> MESSAGE</span>
+      <div class="log-field"><span class="lf-label">from → to</span><span class="lf-value">${escHtml(msg.from)} → ${escHtml(msg.to)}</span></div>
+      <div class="log-field"><span class="lf-label">encrypted payload (server cannot decrypt this)</span><span class="lf-value cipher" title="${escHtml(msg.encryptedPayload)}">${truncate(msg.encryptedPayload, 28)}</span></div>
+    </div>`;
+  } else if (msg.event === 'reset') {
+    html = `<div class="log-entry ev-reset">
+      <span class="le-time">[${ts(msg.timestamp)}]</span>
+      <span class="le-event"> RESET — all state cleared</span>
+    </div><hr style="border-color:#1a1a1a;margin:4px 0">`;
+  }
+  if (html) appendServerLog(html);
+}
+
+// ── Send handlers ─────────────────────────────────────────────────────────────
+
+async function sendMessage(client, recipientId, inputId, messagesId) {
+  const input = document.getElementById(inputId);
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+
+  let cryptoInfo;
+  try {
+    cryptoInfo = await client.send(recipientId, text);
+  } catch (e) {
+    appendMessage(document.getElementById(messagesId),
+      `<div class="message-bubble sent"><div class="message-text" style="color:#f66">Send error: ${escHtml(e.message)}</div></div>`);
+    return;
+  }
+
+  const crypto = makeCryptoToggle(`
+    ${cryptoFieldHtml('Recipient public key', cryptoInfo.recipientPubHex, 'highlight')}
+    ${cryptoFieldHtml('Derived shared key (sharedTx)', cryptoInfo.sharedKeyHex, 'highlight')}
+    ${cryptoFieldHtml('Nonce (random per message)', cryptoInfo.nonceHex)}
+    ${cryptoFieldHtml('Ciphertext', cryptoInfo.cipherHex, 'cipher-color')}
+    ${cryptoFieldHtml('Sent payload (nonce+cipher)', cryptoInfo.payloadHex, 'cipher-color')}
+    ${cryptoFieldHtml('Your plaintext', text, 'plaintext-color')}
+  `);
+  appendMessage(document.getElementById(messagesId),
+    `<div class="message-bubble sent">
+      <div class="message-meta">you → ${recipientId}</div>
+      <div class="message-text">${escHtml(text)}</div>
+      ${crypto}
+    </div>`);
+}
+
+document.getElementById('aliceSend').addEventListener('click', () =>
+  sendMessage(alice, 'Bob', 'aliceInput', 'aliceMessages'));
+document.getElementById('aliceInput').addEventListener('keydown', e => {
+  if (e.key === 'Enter') sendMessage(alice, 'Bob', 'aliceInput', 'aliceMessages');
+});
+
+document.getElementById('bobSend').addEventListener('click', () =>
+  sendMessage(bob, 'Alice', 'bobInput', 'bobMessages'));
+document.getElementById('bobInput').addEventListener('keydown', e => {
+  if (e.key === 'Enter') sendMessage(bob, 'Alice', 'bobInput', 'bobMessages');
+});
+
+// ── Reset ────────────────────────────────────────────────────────────────────
+
+document.getElementById('resetBtn').addEventListener('click', () => {
+  // One client sends the reset (server broadcasts to both)
+  alice.ws.send(JSON.stringify({ type: 'reset' }));
+  // Clear UI messages
+  document.getElementById('aliceMessages').innerHTML = '';
+  document.getElementById('bobMessages').innerHTML = '';
+});
+
+// ── Private key toggles ───────────────────────────────────────────────────────
+
+setupPrivKeyToggle('alicePrivKey', () => alice.privateKeyHex);
+setupPrivKeyToggle('bobPrivKey', () => bob.privateKeyHex);
+
+// ── Boot ──────────────────────────────────────────────────────────────────────
+
+(async () => {
+  await alice.init();
+  await bob.init();
+  setupPrivKeyToggle('alicePrivKey', () => alice.privateKeyHex);
+  setupPrivKeyToggle('bobPrivKey', () => bob.privateKeyHex);
+})();
+</script>
+</body>
+</html>
